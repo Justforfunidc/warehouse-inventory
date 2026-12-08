@@ -7,9 +7,10 @@ ZPL.
 
 Author: **Winston W.** · [LinkedIn](https://www.linkedin.com/in/winston-it)
 
-> **Status: portfolio rebuild of a prototype I built in early 2025.** It was tested end to end against MySQL 8.4,
-> in headless Chrome and with a serial loopback port. It has not yet been tested with a physical handheld scanner
-> or Zebra printer. All barcodes and product data in this repository are demo values.
+> **Status: portfolio rebuild of a prototype I built in early 2025.** The original prototype ran with a real
+> handheld scanner (keyboard wedge) and a Zebra printer on a serial port. This rebuild was tested end to end
+> against MySQL 8.4, in headless Chrome and with a serial loopback port, but hasn't run on that hardware yet.
+> All barcodes and product data in this repository are demo values.
 
 ## Architecture
 
@@ -154,10 +155,15 @@ If the scanner reads the asterisks oddly, remove them from the label data in `la
   JavaScript errors.
 - **Labels:** 126 location codes, invalid Code 39 values rejected, labels too wide rejected, UTF-8 bytes on the
   serial port checked with pyserial's `loop://`.
-- **Not yet tested:** a physical handheld scanner and a physical Zebra printer.
+- **Hardware:** the original 2025 prototype was used with a handheld scanner and a Zebra printer. Most product
+  barcodes scanned correctly, but two or three specific products came through with wrong values (see
+  *Limitations*). The rebuild hasn't been run on the hardware yet.
 
 ## Limitations and next steps
 
+- **Known issue from the prototype:** with the original prototype, two or three specific product barcodes were
+  read with wrong values. The cause isn't confirmed yet. Typical causes are scanner settings (keyboard layout,
+  UPC-A/EAN-13 conversion, Code 39 check-digit or Full-ASCII mode), which need checking on the hardware.
 - No user accounts or login; meant for a local, trusted network.
 - No automated test suite in the repository yet. The checks above were run manually.
 - Ideas: unit tests for `codes.py` and the API, a stock overview per bin (current state instead of the latest
@@ -176,5 +182,7 @@ um oder lässt bei mehreren Paletten mit demselben Barcode den Bediener wählen.
 (Kamera-Scanner, manuelle Eingabe, durchsuchbare Bestandsliste), MySQL mit parametrisierten Abfragen und
 Transaktionen, ein Handscanner im Tastatur-Modus mit Erkennung der Y/Z-Vertauschung (QWERTZ/QWERTY) und
 Zebra-Etiketten in ZPL (Code 39, UTF-8) über eine serielle Schnittstelle. Zugangsdaten kommen nur aus
-Umgebungsvariablen. Status: Portfolio-Neuaufbau eines Prototyps von Anfang 2025, getestet mit MySQL 8.4 und
-Headless-Chrome, noch nicht mit echtem Scanner und Drucker. Lizenz: MIT.
+Umgebungsvariablen. Status: Portfolio-Neuaufbau eines Prototyps von Anfang 2025. Der ursprüngliche Prototyp lief
+mit echtem Handscanner und Zebra-Drucker (bei zwei bis drei Produkten lieferte der Scanner falsche Werte; Ursache
+noch offen). Der Neuaufbau ist mit MySQL 8.4 und Headless-Chrome getestet, aber noch nicht auf der Hardware.
+Lizenz: MIT.
