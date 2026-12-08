@@ -1,0 +1,22 @@
+.env
+.env.*
+!.env.example
+locations.csv
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# local databases / dumps / exports
+*.db
+*.sqlite
+*.sqlite3
+dump*.sql
+backup*.sql
+*.zpl

@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warehouse Scanner</title>
+<link rel="icon" href="data:,">
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+  body { font-family: Arial, sans-serif; margin: 0; padding: 16px; color: #1f2937; max-width: 1100px; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  button { padding: 10px 16px; font-size: 15px; border: 1px solid #1f2937; background: #fff; border-radius: 6px; cursor: pointer; }
+  button.primary { background: #1f2937; color: #fff; }
+  #step { padding: 12px; border-radius: 6px; background: #eef2ff; font-weight: bold; margin-bottom: 8px; }
+  #message { min-height: 22px; margin-bottom: 8px; }
+  .ok { color: #166534; } .err { color: #b91c1c; }
+  #reader { width: 100%; max-width: 420px; margin-bottom: 12px; }
+  form { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-bottom: 12px; }
+  label { display: flex; flex-direction: column; font-size: 13px; gap: 4px; }
+  input[type=text], input[type=search] { padding: 8px; font-size: 15px; }
+  #lastScan { font-family: monospace; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; }
+  th { background: #f3f4f6; }
+  tr.empty td { color: #6b7280; }
+  dialog { border: 1px solid #1f2937; border-radius: 8px; max-width: 560px; width: 90%; }
+  dialog label { flex-direction: row; align-items: flex-start; gap: 8px; padding: 6px 0; font-size: 14px; }
+  .hint { font-size: 13px; color: #6b7280; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Warehouse Scanner</h1>
+
+<div class="bar">
+  <button id="startBtn" class="primary" type="button">Start Scanner</button>
+  <button id="stopBtn" type="button" hidden>Stop Scanner</button>
+  <button id="inventoryBtn" type="button">View Inventory</button>
+</div>
+
+<div id="step">Step 1: scan a location label</div>
+<div id="message"></div>
+<div id="reader"></div>
+
+<form id="manualForm" autocomplete="off">
+  <label>Location <input id="manualLocation" type="text" placeholder="A01H or LOCA01H"></label>
+  <label>Product barcode <input id="manualBarcode" type="text" placeholder="product barcode"></label>
+  <button type="submit">Submit</button>
+</form>
+<p>Last scan: <span id="lastScan">–</span></p>
+
+<section id="inventorySection" hidden>
+  <h2>Inventory (latest 1000 rows)</h2>
+  <input id="search" type="search" placeholder="Search pallet, location, barcode, article ..." style="width: 100%; max-width: 420px;">
+  <p class="hint" id="inventoryCount"></p>
+  <table>
+    <thead><tr><th>Pallet ID</th><th>Location</th><th>Product barcode</th><th>Article</th><th>Article number</th><th>Timestamp</th><th>Status</th></tr></thead>
+    <tbody id="inventoryBody"></tbody>
+  </table>
+</section>
+
+<dialog id="moveDialog">
+  <form method="dialog" id="moveForm">
+    <h2 id="moveTitle">Move pallet</h2>
+    <p class="hint">Several pallets can share a barcode. Choose the pallet you are moving.</p>
+    <div id="moveOptions"></div>
+    <div class="bar">
+      <button type="submit" class="primary" value="move">Confirm</button>
+      <button type="button" id="moveCancel">Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+const LOCATION_RE = /^(A0[1-3]|[B-L]0[1-5]|U0[1-5])[HL]$/;
+let currentLocation = null;      // remembered location (step 1), forgotten after each product
+let busy = false;
+let scanner = null;
+let lastCameraValue = "", lastCameraTime = 0;
+let inventoryRows = [];
+
+const $ = (id) => document.getElementById(id);
+const clean = (raw) => String(raw || "").trim().toUpperCase().replaceAll("*", "");
+
+function parseLocation(value) {
+  const code = value.startsWith("LOC") ? value.slice(3) : value;
+  return LOCATION_RE.test(code) ? code : null;
+}
+
+function message(text, kind = "") { const m = $("message"); m.textContent = text; m.className = kind; }
+function setStep() {
+  $("step").textContent = currentLocation
+    ? `Step 2: location ${currentLocation} – now scan the product`
+    : "Step 1: scan a location label";
+}
+function resetFlow() { currentLocation = null; setStep(); }
+
+async function api(method, url, body) {
+  const res = await fetch(url, { method, headers: { "Content-Type": "application/json" },
+                                 body: body ? JSON.stringify(body) : undefined });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* non-JSON error */ }
+  return { ok: res.ok, status: res.status, data };
+}
+
+// ---------------------------------------------------------------- scan handling (location first, then product)
+async function handleScan(raw) {
+  if (busy || $("moveDialog").open) return;
+  const value = clean(raw);
+  if (!value) return;
+  $("lastScan").textContent = value;
+  if (value.startsWith("LOC")) {
+    const location = parseLocation(value);
+    if (!location) { message(`Unknown location: ${value}`, "err"); return; }
+    currentLocation = location;
+    setStep();
+    message(`Location ${location} set.`, "ok");
+    return;
+  }
+  if (!currentLocation) { message("Scan a location first, then the product.", "err"); return; }
+  await processProduct(value, currentLocation);
+}
+
+async function processProduct(barcode, location) {
+  busy = true;
+  try {
+    const check = await api("POST", "/api/check_product", { barcode });
+    if (!check.ok) { message(check.data.error || "Check failed", "err"); resetFlow(); return; }
+    const { palettes, suggestion } = check.data;
+    if (palettes.length === 0 && !suggestion) {
+      await createPalette(check.data.barcode, location);
+      resetFlow();
+      return;
+    }
+    openMoveDialog(check.data.barcode, location, palettes, suggestion);   // never guess: operator chooses
+  } catch (e) {
+    message("Server not reachable", "err"); resetFlow();
+  } finally {
+    busy = false;
+  }
+}
+
+async function createPalette(barcode, location) {
+  const res = await api("POST", "/api/save_product", { barcode, location });
+  if (res.ok) message(`New pallet ${res.data.palette.palette_id} stored at ${location}.`, "ok");
+  else message(res.data.error || "Save failed", "err");
+  if (!$("inventorySection").hidden) loadInventory();
+}
+
+async function movePalette(paletteId, location) {
+  const res = await api("POST", "/api/move_palette", { palette_id: paletteId, new_location: location });
+  if (!res.ok) message(res.data.error || "Move failed", "err");
+  else if (res.data.result === "unchanged") message(`${paletteId} is already at ${location}. Nothing changed.`, "ok");
+  else message(`${paletteId} moved from ${res.data.old_location} to ${res.data.new_location}.`, "ok");
+  if (!$("inventorySection").hidden) loadInventory();
+}
+
+// ---------------------------------------------------------------- move dialog with radio buttons
+function radio(value, text, checked) {
+  const label = document.createElement("label");
+  const input = document.createElement("input");
+  input.type = "radio"; input.name = "choice"; input.value = value; input.checked = checked;
+  const span = document.createElement("span"); span.textContent = text;
+  label.append(input, span);
+  return label;
+}
+
+function openMoveDialog(barcode, location, palettes, suggestion) {
+  $("moveTitle").textContent = `Move to ${location}`;
+  const box = $("moveOptions");
+  box.replaceChildren();
+  palettes.forEach((p, i) => box.append(radio("move:" + p.palette_id,
+    `${p.palette_id} – at ${p.location_code} – ${p.artikel} (${p.timestamp})`, i === 0 && palettes.length === 1)));
+  if (suggestion) {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = `No pallet with ${barcode}. Found ${suggestion.barcode} (${suggestion.reason}):`;
+    box.append(note);
+    suggestion.palettes.forEach((p) => box.append(radio("move:" + p.palette_id,
+      `${p.palette_id} – at ${p.location_code} – ${p.artikel}`, false)));
+    if (palettes.length === 0) box.append(radio("create:" + barcode, `Create a new pallet PAL${barcode} at ${location}`, false));
+  }
+  $("moveDialog").dataset.location = location;
+  $("moveDialog").showModal();
+}
+
+$("moveForm").addEventListener("submit", async (e) => {
+  const choice = $("moveForm").querySelector("input[name=choice]:checked");
+  const location = $("moveDialog").dataset.location;
+  if (!choice) { e.preventDefault(); return; }               // keep the dialog open until a pallet is chosen
+  const [action, value] = [choice.value.slice(0, choice.value.indexOf(":")), choice.value.slice(choice.value.indexOf(":") + 1)];
+  if (action === "move") await movePalette(value, location);
+  else await createPalette(value, location);
+  resetFlow();
+});
+$("moveCancel").addEventListener("click", () => { $("moveDialog").close(); message("Cancelled. Nothing changed."); resetFlow(); });
+
+// ---------------------------------------------------------------- manual form
+$("manualForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const loc = clean($("manualLocation").value), bc = clean($("manualBarcode").value);
+  if (loc) await handleScan(loc.startsWith("LOC") ? loc : "LOC" + loc);
+  if (bc && (currentLocation || !loc)) await handleScan(bc);     // no location at all -> "scan a location first"
+  $("manualBarcode").value = "";
+});
+
+// ---------------------------------------------------------------- camera reader (Html5Qrcode)
+$("startBtn").addEventListener("click", async () => {
+  if (!window.Html5Qrcode) { message("Camera library could not be loaded (internet needed).", "err"); return; }
+  scanner = scanner || new Html5Qrcode("reader");
+  try {
+    await scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: { width: 320, height: 140 } }, (text) => {
+      const now = Date.now();
+      if (text === lastCameraValue && now - lastCameraTime < 2000) return;   // same code still in view
+      lastCameraValue = text; lastCameraTime = now;
+      handleScan(text);
+    });
+    $("startBtn").hidden = true; $("stopBtn").hidden = false;
+  } catch (err) {
+    message("Camera not available. Browsers allow the camera only on https:// or http://localhost.", "err");
+  }
+});
+$("stopBtn").addEventListener("click", async () => {
+  if (scanner) await scanner.stop();
+  $("startBtn").hidden = false; $("stopBtn").hidden = true;
+});
+
+// ---------------------------------------------------------------- inventory table with search
+async function loadInventory() {
+  const res = await api("GET", "/get-inventory");
+  if (!res.ok) { message(res.data.error || "Could not load inventory", "err"); return; }
+  inventoryRows = res.data;
+  renderInventory();
+}
+function renderInventory() {
+  const q = $("search").value.trim().toUpperCase();
+  const body = $("inventoryBody");
+  body.replaceChildren();
+  const rows = inventoryRows.filter((r) => !q || [r.palette_id, r.location_code, r.product_barcode, r.artikel,
+    r.artikel_number, r.status].some((v) => String(v || "").toUpperCase().includes(q)));
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    if (r.product_barcode === "EMPTY") tr.className = "empty";
+    for (const v of [r.palette_id, r.location_code, r.product_barcode, r.artikel, r.artikel_number, r.timestamp, r.status]) {
+      const td = document.createElement("td"); td.textContent = v ?? ""; tr.append(td);
+    }
+    body.append(tr);
+  }
+  $("inventoryCount").textContent = `${rows.length} of ${inventoryRows.length} rows`;
+}
+$("inventoryBtn").addEventListener("click", () => { $("inventorySection").hidden = false; loadInventory(); });
+$("search").addEventListener("input", renderInventory);
+
+setStep();
+</script>
+</body>
+</html>
